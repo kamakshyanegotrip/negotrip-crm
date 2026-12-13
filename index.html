@@ -331,8 +331,8 @@ function gateSignIn(){ $("#app").innerHTML = `<div class="gate"><div class="card
 if(sb) sb.auth.onAuthStateChange(ev=>{ if(ev==="SIGNED_OUT"){ S.me = null; gateSignIn(); } });
 
 // ---------------------------------------------------------------- shell and routes
-const TABS = [["dashboard","Dashboard"],["leads","Leads"],["tasks","Tasks"],["customers","Customers"],["team","Team"]];
-const TAB_OF = { lead:"leads", customer:"customers" };
+const TABS = [["dashboard","Dashboard"],["leads","Leads"],["tasks","Tasks"],["customers","Customers"],["suppliers","Suppliers"],["rates","Rates"],["team","Team"]];
+const TAB_OF = { lead:"leads", customer:"customers", supplier:"suppliers" };
 function renderShell(){
   $("#app").innerHTML = `<nav class="tabs" aria-label="CRM sections" id="tabs"></nav><section id="view"></section>`;
   renderTabs();
@@ -349,7 +349,7 @@ function parseRoute(){
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   return { name: parts[0] || "dashboard", id: parts[1] || "" };
 }
-const VIEWS = { dashboard:viewDashboard, leads:viewLeads, lead:viewLead, tasks:viewTasks, customers:viewCustomers, customer:viewCustomer, team:viewTeam };
+const VIEWS = { dashboard:viewDashboard, leads:viewLeads, lead:viewLead, tasks:viewTasks, customers:viewCustomers, customer:viewCustomer, suppliers:viewSuppliers, supplier:viewSupplier, rates:viewRates, team:viewTeam };
 function route(keepScroll){
   if(!S.me) return;
   S.route = parseRoute();
@@ -939,6 +939,362 @@ function staffEdit(id){
   });
 }
 
+// ---------------------------------------------------------------- suppliers and rates (roadmap step 2)
+const CAN_RATES = ["super_admin","company_admin","supplier_manager","branch_manager"];
+const RATE_TYPE = { hotel_room:"Hotel rooms", meal:"Meals", taxi:"Taxis", activity:"Activities", entry_ticket:"Entry tickets", guide:"Guides", surcharge:"Surcharges" };
+const KIND_TYPE = { hotel:"hotel_room", restaurant:"meal", transporter:"taxi", activity:"activity", dmc:"activity", guide:"guide" };
+const SUP_KIND = { hotel:"Hotel", transporter:"Transporter", restaurant:"Restaurant", activity:"Activity operator", guide:"Guide", dmc:"DMC partner" };
+const UNIT = { per_room_night:"per room-night", per_person:"per person", per_group:"per group", per_day:"per day", per_transfer:"per transfer", per_half_day:"per half day", per_full_day:"per full day", percent:"percent" };
+const BAND = { single:"Single", double:"Double", extra_bed:"Extra bed", child_with_bed:"Child with bed", child_no_bed:"Child without bed", indian_adult:"Indian adult", indian_child:"Indian child", foreign_adult:"Foreign adult", foreign_child:"Foreign child", camera:"Camera fee" };
+const MEAL_ITEM = { breakfast:"Breakfast", lunch:"Lunch", dinner:"Dinner", evening_snacks:"Evening snacks", gala_dinner:"Gala dinner" };
+const AUD = { all:"B2C and B2B", b2c:"B2C only", b2b:"B2B only" };
+const EXTRA_LABEL = { km_limit:"Km limit", extra_km_rate:"Extra km rate (Rs)", driver_allowance:"Driver allowance (Rs)", night_halt:"Night halt (Rs)", tolls_parking:"Tolls and parking", route:"Route", compulsory_dates:"Compulsory dates", applies_to:"Applies to" };
+const FIELD_LABEL = { supplier:"Supplier", item:"Item", band:"Guest or occupancy", meal_plan:"Meal plan", unit:"Unit", price:"Price", currency:"Currency", audience:"Audience", valid_from:"First valid date", valid_to:"Last valid date", compulsory_dates:"Compulsory dates", tolls_parking:"Tolls and parking", km_limit:"Km limit", extra_km_rate:"Extra km rate", driver_allowance:"Driver allowance", night_halt:"Night halt", route:"Route", applies_to:"Applies to" };
+S.rt = S.rt || "hotel_room";
+S.rateIndex = S.rateIndex || {};
+S.ratePrev = null;
+
+function canRates(){ return !!S.me && CAN_RATES.includes(S.me.role); }
+async function specs(){ if(!S.spec){ S.spec = (await api("rate_spec")).types; } return S.spec; }
+function num(n){ return n==null || n==="" ? "" : Number(n).toLocaleString("en-IN", {maximumFractionDigits:2}); }
+function priceText(x){ return x.unit === "percent" ? num(x.price) + "%" : (x.currency && x.currency !== "INR" ? num(x.price) + " " + esc(x.currency) : rupees(x.price)); }
+function extraText(extra){ return Object.keys(extra || {}).map(k=>`${EXTRA_LABEL[k] || k}: ${extra[k]}`).join(" · "); }
+function downloadBlob(blob, name){
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+function loadXlsx(){
+  if(window.XLSX) return Promise.resolve(window.XLSX);
+  return new Promise((ok, no)=>{
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
+    s.onload = ()=>ok(window.XLSX);
+    s.onerror = ()=>no(new Error("The spreadsheet library did not load. Check your connection and try again."));
+    document.head.appendChild(s);
+  });
+}
+
+// ---- suppliers
+function viewSuppliers(){
+  const kind = (S.sf && S.sf.kind) || "", q = (S.sf && S.sf.q) || "";
+  $("#view").innerHTML = `<div class="card">
+    <div class="bar"><div class="grow"><input type="search" id="supQ" placeholder="Search supplier or city" value="${esc(q)}" aria-label="Search suppliers"></div>
+      <select id="supKind" aria-label="Kind"><option value="">All kinds</option>${Object.keys(SUP_KIND).map(k=>`<option value="${k}" ${kind===k?"selected":""}>${esc(SUP_KIND[k])}</option>`).join("")}</select>
+      ${canRates() ? `<button class="btn" data-act="supAdd">Add supplier</button>` : ""}</div>
+    <div id="supList"><p class="muted empty">Loading suppliers…</p></div></div>`;
+  loadSuppliers();
+}
+async function loadSuppliers(){
+  const seq = viewSeq;
+  S.sf = { kind: $("#supKind") ? $("#supKind").value : "", q: $("#supQ") ? $("#supQ").value.trim() : "" };
+  try{
+    const r = await api("supplier_list", { kind: S.sf.kind || undefined, q: S.sf.q || undefined });
+    if(seq !== viewSeq || !$("#supList")) return;
+    const list = r.suppliers || [];
+    $("#supList").innerHTML = list.length ? `<div class="tablewrap"><table>
+      <thead><tr><th>Name</th><th>Kind</th><th>City</th><th>GSTIN</th><th class="num">Active rates</th></tr></thead>
+      <tbody>${list.map(s=>`<tr>
+        <td><a href="#/supplier/${esc(s.id)}"><b>${esc(s.name)}</b></a>${s.active ? "" : ` <span class="pill bad">Inactive</span>`}</td>
+        <td>${esc(SUP_KIND[s.kind] || s.kind)}</td><td>${esc(s.city || "")}</td><td>${esc(s.gstin || "")}</td>
+        <td class="num">${esc(s.rates_active)}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty"><p class="muted">No suppliers yet. Add the hotels, transporters, restaurants and guides you buy from, then upload their rates.</p></div>`;
+  }catch(e){
+    if(seq !== viewSeq) return;
+    if(e.code === "signed_out"){ fail(e); return; }
+    if($("#supList")) $("#supList").innerHTML = `<div class="empty"><p class="err">${esc(e.message)}</p></div>`;
+  }
+}
+function supplierForm(s){
+  const v = s || {};
+  const fields = [
+    {id:"kind", label:"Kind", type:"select", value:v.kind || "hotel", options:Object.keys(SUP_KIND).map(k=>[k, SUP_KIND[k]])},
+    {id:"name", label:"Name", type:"text", max:160, value:v.name || ""},
+    {id:"city", label:"City", type:"text", max:80, value:v.city || "", optional:true},
+    {id:"state", label:"State", type:"text", max:80, value:v.state || "", optional:true},
+    {id:"gstin", label:"GSTIN", type:"text", max:15, value:v.gstin || "", optional:true, placeholder:"21AAAAA0000A1Z5", hint:"15 characters. Leave empty if the supplier has none."},
+    {id:"contact_name", label:"Contact person", type:"text", max:120, value:v.contact_name || "", optional:true},
+    {id:"phone", label:"Phone", type:"tel", max:30, value:v.phone_e164 || "", optional:true},
+    {id:"email", label:"Email", type:"text", max:160, value:v.email || "", optional:true},
+    {id:"payment_terms", label:"Payment terms", type:"text", max:200, value:v.payment_terms || "", optional:true, placeholder:"e.g. 30 days after check-out"},
+    {id:"notes", label:"Notes", type:"textarea", wide:true, max:2000, value:v.notes || "", optional:true}
+  ];
+  if(s) fields.push({id:"active", label:"Status", type:"select", value:s.active ? "yes" : "no", options:[["yes","Active"],["no","Inactive"]]});
+  openForm({
+    title: s ? s.name : "Add supplier", submit: s ? "Save" : "Add supplier", fields,
+    onSubmit: async f=>{
+      const body = { kind:f.kind, name:f.name, city:f.city, state:f.state, gstin:f.gstin, contact_name:f.contact_name,
+                     phone:f.phone, email:f.email, payment_terms:f.payment_terms, notes:f.notes };
+      if(s){ body.id = s.id; body.active = f.active === "yes"; }
+      const r = await api("supplier_save", body);
+      toast(s ? "Saved." : "Supplier added.");
+      if(s) refresh(); else location.hash = "#/supplier/" + r.id;
+    }
+  });
+}
+function viewSupplier(id){
+  $("#view").innerHTML = `<p class="muted empty">Loading supplier…</p>`;
+  const seq = viewSeq;
+  api("supplier_get", {id}).then(r=>{
+    if(seq !== viewSeq || !$("#view")) return;
+    S.supplier = r; renderSupplier();
+  }).catch(e=>{
+    if(seq !== viewSeq) return;
+    if(e.code === "signed_out"){ fail(e); return; }
+    $("#view").innerHTML = `<div class="card"><p class="err">${esc(e.message)}</p><a href="#/suppliers">Back to suppliers</a></div>`;
+  });
+}
+function renderSupplier(){
+  const s = S.supplier.supplier, rates = S.supplier.rates || [], groups = {};
+  rates.forEach(x=>{ (groups[x.rate_type] = groups[x.rate_type] || []).push(x); });
+  $("#view").innerHTML = `<div class="card">
+    <p><a href="#/suppliers">← Suppliers</a></p>
+    <h2>${esc(s.name)} ${s.active ? "" : `<span class="pill bad">Inactive</span>`}</h2>
+    <p class="muted">${esc(SUP_KIND[s.kind] || s.kind)}${s.city ? " · " + esc(s.city) : ""}${s.state ? ", " + esc(s.state) : ""}</p>
+    ${kv([["GSTIN", s.gstin], ["Contact", s.contact_name], ["Phone", s.phone_e164], ["Email", s.email], ["Payment terms", s.payment_terms], ["Notes", s.notes]])}
+    ${canRates() ? `<div class="acts" style="margin-top:12px"><button class="btn sm ghost" data-act="supEdit">Edit supplier</button><button class="btn sm" data-act="rateAddFor">Add a rate</button></div>` : ""}
+  </div>
+  <div class="card"><h2>Rates</h2>${rates.length
+    ? Object.keys(groups).map(t=>`<h3>${esc(RATE_TYPE[t] || t)}</h3>${rateTable(groups[t], false)}`).join("")
+    : `<p class="muted">No rates yet. Upload this supplier's rate sheet on the Rates page, or add one here.</p>`}</div>`;
+}
+
+// ---- rates
+function rateTable(rows, withSupplier){
+  const can = canRates();
+  rows.forEach(x=>{ S.rateIndex[x.id] = x; });
+  return `<div class="tablewrap"><table><thead><tr>${withSupplier ? "<th>Supplier</th>" : ""}<th>Item</th><th>Guest or occupancy</th><th>Meal plan</th><th>Audience</th><th>Unit</th><th class="num">Price</th><th>Valid from</th><th>Valid to</th><th>Details</th>${can ? "<th></th>" : ""}</tr></thead>
+    <tbody>${rows.map(x=>`<tr>
+      ${withSupplier ? `<td>${esc(x.supplier || "")}</td>` : ""}
+      <td>${esc(MEAL_ITEM[x.item] || x.item)}</td>
+      <td>${esc(BAND[x.band] || x.band || "")}</td>
+      <td>${esc(x.meal_plan || "")}</td>
+      <td>${esc(AUD[x.audience] || x.audience)}</td>
+      <td>${esc(UNIT[x.unit] || x.unit)}</td>
+      <td class="num">${priceText(x)}</td>
+      <td class="num">${esc(x.valid_from)}</td><td class="num">${esc(x.valid_to)}</td>
+      <td class="small">${esc(extraText(x.extra))}</td>
+      ${can ? `<td><div class="acts"><button class="link quiet" data-act="rateEdit" data-id="${esc(x.id)}">Change</button><button class="link quiet" data-act="rateEnd" data-id="${esc(x.id)}">End</button></div></td>` : ""}
+    </tr>`).join("")}</tbody></table></div>`;
+}
+function viewRates(){
+  const type = S.rt;
+  $("#view").innerHTML = `<div class="card">
+    <div class="bar" style="flex-wrap:wrap">${Object.keys(RATE_TYPE).map(t=>`<button class="btn sm ${t===type ? "" : "ghost"}" data-act="rateType" data-id="${t}" aria-pressed="${t===type}">${esc(RATE_TYPE[t])}</button>`).join("")}</div>
+    <div class="bar" style="margin-top:4px">
+      <button class="btn sm ghost" data-act="rateTemplate" data-id="xlsx">Excel template</button>
+      <button class="btn sm ghost" data-act="rateTemplate" data-id="csv">CSV template</button>
+      ${canRates() ? `<label class="btn sm ghost" style="cursor:pointer">Upload file<input type="file" id="rateFile" accept=".xlsx,.xls,.csv" hidden></label><button class="btn sm" data-act="rateAdd">Add a rate</button>` : ""}
+    </div>
+    <p class="muted small">Upload file: the sheet is checked first, row by row, and nothing is saved until you confirm. Every upload is kept as a version. Changing a rate ends the old one; quotes already sent keep the price they were given.</p>
+    <div id="ratePreview"></div>
+    <h2 style="margin-top:16px">Saved rates · ${esc(RATE_TYPE[type])}</h2>
+    <div id="rateList"><p class="muted empty">Loading…</p></div>
+    <h3>Upload history</h3><div id="rateUploads"><p class="muted small">Loading…</p></div>
+  </div>`;
+  loadRates(); loadUploads();
+  if(S.ratePrev && S.ratePrev.type === type) renderPreview();
+}
+async function loadRates(){
+  const seq = viewSeq, type = S.rt;
+  try{
+    await specs();
+    const r = await api("rate_list", {rate_type:type});
+    if(seq !== viewSeq || !$("#rateList")) return;
+    $("#rateList").innerHTML = r.rates.length ? rateTable(r.rates, true) : `<p class="muted">No ${esc(RATE_TYPE[type].toLowerCase())} saved yet.</p>`;
+  }catch(e){
+    if(seq !== viewSeq) return;
+    if(e.code === "signed_out"){ fail(e); return; }
+    if($("#rateList")) $("#rateList").innerHTML = `<p class="err">${esc(e.message)}</p>`;
+  }
+}
+async function loadUploads(){
+  const seq = viewSeq, type = S.rt;
+  try{
+    const r = await api("upload_list", {rate_type:type});
+    if(seq !== viewSeq || !$("#rateUploads")) return;
+    const u = r.uploads || [];
+    $("#rateUploads").innerHTML = u.length ? `<div class="tablewrap"><table><thead><tr><th>When</th><th>Source</th><th>File</th><th class="num">Rows</th><th class="num">Still active</th><th>Saved by</th></tr></thead><tbody>${u.map(x=>`<tr>
+      <td>${esc(when(x.created_at))}</td><td>${x.source === "form" ? "Form" : "File"}</td><td>${esc(x.file_name || "Form entry")}</td>
+      <td class="num">${esc(x.row_count)}</td><td class="num">${esc(x.rates_active)}</td><td>${esc(x.saved_by_label || "")}</td></tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted small">Nothing uploaded yet for this type.</p>`;
+  }catch(e){ if(seq !== viewSeq) return; if(e.code === "signed_out"){ fail(e); return; } }
+}
+function helpFor(c, sp){
+  switch(c){
+    case "supplier": return (sp.supplier === "required" ? "Required. " : "Optional. ") + "Name exactly as in the supplier list";
+    case "item": return sp.items ? sp.items.join(", ") : sp.item_label + " (free text)";
+    case "band": return sp.bands.join(", ");
+    case "meal_plan": return sp.meal_plans.join(", ");
+    case "unit": return sp.units.join(", ");
+    case "price": return "Rupees, for example 2500 or 2,500.50 (percent: 0 to 100)";
+    case "currency": return "Three letters, for example INR";
+    case "audience": return "all, b2c or b2b";
+    case "valid_from": case "valid_to": return "Date as 2026-12-01";
+    case "compulsory_dates": return "Day-month pairs separated by semicolons, for example 24-12;31-12";
+    case "tolls_parking": return "included or extra";
+    case "route": return "Pick-up to drop-off, free text";
+    case "km_limit": case "extra_km_rate": case "driver_allowance": case "night_halt": return "Number";
+    case "applies_to": return "Free text, for example hotel or rate";
+    default: return "";
+  }
+}
+function rateColumns(sp){
+  const cols = [];
+  if(sp.supplier !== "none") cols.push("supplier");
+  cols.push("item");
+  if(sp.bands && sp.bands.length) cols.push("band");
+  if(S.rt === "hotel_room") cols.push("meal_plan");
+  cols.push("unit", "price", "currency", "audience", "valid_from", "valid_to", ...sp.extra_keys);
+  return cols;
+}
+async function rateTemplate(kind){
+  try{
+    const sp = (await specs())[S.rt], cols = rateColumns(sp), base = "negotrip_" + S.rt + "_template";
+    if(kind === "csv"){ downloadBlob(new Blob([cols.join(",") + "\n"], {type:"text/csv"}), base + ".csv"); return; }
+    const X = await loadXlsx();
+    const wb = X.utils.book_new();
+    X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([cols]), "Rates");
+    X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([["Column", "What to enter"], ...cols.map(c=>[c, helpFor(c, sp)])]), "How to fill");
+    X.writeFile(wb, base + ".xlsx");
+  }catch(e){ fail(e); }
+}
+function parseCsv(text){
+  const rows = []; let row = [], cur = "", q = false;
+  text = text.replace(/^\uFEFF/, "");
+  for(let i = 0; i < text.length; i++){
+    const c = text[i];
+    if(q){
+      if(c === '"'){ if(text[i+1] === '"'){ cur += '"'; i++; } else q = false; }
+      else cur += c;
+    }
+    else if(c === '"') q = true;
+    else if(c === ","){ row.push(cur); cur = ""; }
+    else if(c === "\n" || c === "\r"){
+      if(c === "\r" && text[i+1] === "\n") i++;
+      row.push(cur); rows.push(row); row = []; cur = "";
+    }
+    else cur += c;
+  }
+  if(cur !== "" || row.length){ row.push(cur); rows.push(row); }
+  return rows;
+}
+function isoLocal(d){ const p = n => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()); }
+async function readRows(f){
+  let table;
+  if(/\.csv$/i.test(f.name)){
+    table = parseCsv(await f.text());
+  }else{
+    const X = await loadXlsx();
+    const book = X.read(await f.arrayBuffer(), {type:"array", cellDates:true});
+    const sheet = book.Sheets["Rates"] || book.Sheets[book.SheetNames[0]];
+    const grid = X.utils.sheet_to_json(sheet, {header:1, defval:"", raw:true});
+    table = grid.map(rw => rw.map(v => v instanceof Date ? isoLocal(v) : String(v)));
+  }
+  if(!table.length) return [];
+  const heads = table[0].map(h => String(h).trim().toLowerCase().replace(/\s+/g, "_"));
+  return table.slice(1)
+    .map(cells => { const r = {}; heads.forEach((h, i) => { if(h) r[h] = String(cells[i] ?? "").trim(); }); return r; })
+    .filter(r => Object.values(r).some(v => v !== ""));
+}
+async function onRateFile(input){
+  const f = input.files && input.files[0];
+  input.value = "";
+  if(!f) return;
+  const type = S.rt;
+  try{
+    toast("Checking the file…");
+    const rows = await readRows(f);
+    if(!rows.length) throw new Error("The file has no rows under the column names.");
+    const res = await api("rate_preview", {rate_type:type, rows});
+    S.ratePrev = {type, rows, res, file:f.name};
+    renderPreview();
+  }catch(e){ fail(e); }
+}
+function renderPreview(){
+  const p = S.ratePrev, el = $("#ratePreview");
+  if(!p || !el) return;
+  const bad = p.res.error_count, ok = p.res.ok_count;
+  el.innerHTML = `<div class="card" style="margin-top:12px"><h2>Check before saving</h2>
+    <p class="muted">${esc(p.file)} · ${esc(p.rows.length)} rows · <span class="pill ${bad ? "bad" : "ok"}">${bad ? esc(bad) + " with problems" : "All rows ok"}</span></p>
+    <p class="muted small">${bad ? "Nothing is saved until every row is fixed. Correct the file and upload it again." : "Nothing is saved yet. Check the rows, then confirm."}</p>
+    <div class="tablewrap"><table><thead><tr><th class="num">Row</th><th>Result</th><th>Details</th></tr></thead><tbody>${p.res.rows.map(x=>`<tr>
+      <td class="num">${esc(x.row)}</td>
+      <td><span class="pill ${x.ok ? "ok" : "bad"}">${x.ok ? "OK" : "Fix"}</span></td>
+      <td>${x.ok ? esc(summary(x.value)) : x.errors.map(e=>`<div>${esc(FIELD_LABEL[e.field] || e.field)}: ${esc(e.message)}</div>`).join("")}</td></tr>`).join("")}</tbody></table></div>
+    <div class="acts" style="margin-top:12px"><button class="btn ghost" data-act="rateCancelPreview">Cancel</button>${canRates() && !bad ? `<button class="btn" data-act="rateConfirm">Save ${esc(ok)} rates</button>` : ""}</div></div>`;
+  el.scrollIntoView({behavior:"smooth", block:"nearest"});
+}
+function summary(v){
+  return [v.supplier, v.item && (MEAL_ITEM[v.item] || v.item), v.band && (BAND[v.band] || v.band), v.meal_plan,
+          (v.price != null ? num(v.price) + " " + (UNIT[v.unit] || v.unit) : ""), v.valid_from + " to " + v.valid_to].filter(Boolean).join(" · ");
+}
+function rateForm(existing, presetSupplier){
+  const type = S.rt, sp = S.spec[type], x = existing || {}, ex = x.extra || {};
+  const fields = [];
+  if(sp.supplier !== "none") fields.push({id:"supplier", label:"Supplier", type:"text", max:160, value:x.supplier || presetSupplier || "", optional:sp.supplier !== "required", placeholder:"Exact name from the supplier list"});
+  if(sp.items) fields.push({id:"item", label:sp.item_label, type:"select", value:x.item || sp.items[0], options:sp.items.map(k=>[k, MEAL_ITEM[k] || k])});
+  else fields.push({id:"item", label:sp.item_label, type:"text", max:160, value:x.item || ""});
+  if(sp.bands && sp.bands.length) fields.push({id:"band", label:type === "hotel_room" ? "Occupancy" : "Guest type", type:"select", value:x.band || sp.bands[0], options:sp.bands.map(k=>[k, BAND[k] || k])});
+  if(type === "hotel_room") fields.push({id:"meal_plan", label:"Meal plan", type:"select", value:x.meal_plan || "CP", options:sp.meal_plans.map(k=>[k, k])});
+  fields.push({id:"unit", label:"Unit", type:"select", value:x.unit || sp.units[0], options:sp.units.map(k=>[k, UNIT[k] || k])});
+  fields.push({id:"price", label:"Price (Rs, or % for surcharges)", type:"text", max:14, value:x.price != null ? String(x.price) : "", placeholder:"e.g. 4500"});
+  fields.push({id:"audience", label:"Audience", type:"select", value:x.audience || "all", options:[["all", AUD.all], ["b2c", AUD.b2c], ["b2b", AUD.b2b]]});
+  fields.push({id:"valid_from", label:"First valid date", type:"date", value:x.valid_from || ""});
+  fields.push({id:"valid_to", label:"Last valid date", type:"date", value:x.valid_to || ""});
+  sp.extra_keys.forEach(k=>{
+    const hint = k === "tolls_parking" ? "included or extra" : k === "compulsory_dates" ? "for example 24-12;31-12" : "";
+    fields.push({id:k, label:EXTRA_LABEL[k] || k, type:"text", max:160, value:ex[k] != null ? String(ex[k]) : "", optional:true, hint});
+  });
+  openForm({
+    title: existing ? "Change this rate" : "Add a rate", submit: existing ? "Save change" : "Add rate",
+    intro: existing ? "The rate being changed stays on record with its dates. Only new quotes use the new price." : "Dates must not overlap a rate already saved for the same item and guest type.",
+    fields,
+    onSubmit: async f=>{
+      const row = {};
+      fields.forEach(d=>{ row[d.id] = f[d.id]; });
+      row.currency = "INR";
+      const body = {rate_type:type, row};
+      if(existing) body.id = existing.id;
+      await api("rate_edit", body);
+      toast(existing ? "Rate changed. The old price is kept on record." : "Rate added.");
+      refresh();
+    }
+  });
+}
+function endRate(x){
+  openForm({ title:"End this rate?", submit:"End rate", fields:[],
+    intro:`${x.item}${x.band ? " · " + (BAND[x.band] || x.band) : ""}, ${x.valid_from} to ${x.valid_to}. It stays on record and quotes already sent are not changed. Nothing new will be priced with it.`,
+    onSubmit: async ()=>{ await api("rate_deactivate", {id:x.id}); toast("Rate ended."); refresh(); } });
+}
+
+// ---------------------------------------------------------------- suppliers and rates: actions
+const SR_ACT = {
+  supAdd: ()=>supplierForm(null),
+  supEdit: ()=>{ if(S.supplier) supplierForm(S.supplier.supplier); },
+  rateType: el=>{ S.rt = el.dataset.id; S.ratePrev = null; route(true); },
+  rateTemplate: el=>rateTemplate(el.dataset.id),
+  rateAdd: async ()=>{ try{ await specs(); rateForm(null, null); }catch(e){ fail(e); } },
+  rateEdit: el=>{ const x = S.rateIndex[el.dataset.id]; if(x){ specs().then(()=>rateForm(x, null)).catch(fail); } },
+  rateEnd: el=>{ const x = S.rateIndex[el.dataset.id]; if(x) endRate(x); },
+  rateAddFor: async ()=>{
+    try{
+      await specs();
+      const s = S.supplier.supplier;
+      S.rt = KIND_TYPE[s.kind] || "hotel_room";
+      rateForm(null, s.name);
+    }catch(e){ fail(e); }
+  },
+  rateConfirm: async ()=>{
+    const p = S.ratePrev; if(!p) return;
+    try{
+      const r = await api("rate_save", {rate_type:p.type, rows:p.rows, file_name:p.file, source:"file"});
+      toast(`Saved ${r.saved} rates as a new upload.`);
+      S.ratePrev = null; refresh();
+    }catch(e){ S.ratePrev = null; fail(e); refresh(); }
+  },
+  rateCancelPreview: ()=>{ S.ratePrev = null; const el = $("#ratePreview"); if(el) el.innerHTML = ""; }
+};
+
 // ---------------------------------------------------------------- form dialog
 const dlg = $("#dlg");
 let formCtx = null;
@@ -1011,7 +1367,8 @@ const ACT = {
     openForm({ title:"Remove this traveller?", submit:"Remove", fields:[], intro:`${t.full_name} will no longer be listed for this customer.`,
       onSubmit: async ()=>{ await api("traveller_save", {id:t.id, remove:true}); toast("Traveller removed."); refresh(); } });
   },
-  staffEdit: el=>staffEdit(el.dataset.id)
+  staffEdit: el=>staffEdit(el.dataset.id),
+  ...SR_ACT
 };
 document.addEventListener("click", e=>{
   const el = e.target.closest("[data-act]");
@@ -1021,6 +1378,7 @@ let qTimer = 0;
 document.addEventListener("input", e=>{
   if(e.target.id==="q"){ S.lf.q = e.target.value.trim(); clearTimeout(qTimer); qTimer = setTimeout(loadLeads, 350); }
   if(e.target.id==="cq"){ S.cq = e.target.value.trim(); clearTimeout(qTimer); qTimer = setTimeout(loadCustomers, 350); }
+  if(e.target.id==="supQ"){ clearTimeout(qTimer); qTimer = setTimeout(loadSuppliers, 350); }
 });
 document.addEventListener("change", e=>{
   const id = e.target.id;
@@ -1036,6 +1394,8 @@ document.addEventListener("change", e=>{
         onClose: ()=>refresh() });
     }else leadCall("lead_set_status", {status:to}, "Stage changed to " + (STATUS[to] || to) + ".");
   }
+  else if(id==="supKind") loadSuppliers();
+  else if(id==="rateFile") onRateFile(e.target);
   else if(id==="leadOwner"){ leadCall("lead_assign", {staff_id:e.target.value || null}, e.target.value ? "Owner changed." : "Owner removed."); }
 });
 

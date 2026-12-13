@@ -52,6 +52,7 @@ Behind the screens:
 | `db/002_lead_engine.sql` | Lead engine: duplicates, scoring, assignment, tasks, customers, `crm.api` |
 | `db/003_intake_reuse.sql` | Intake for connected lead sources: reuse of an open lead when the same person writes again, AI screening verdict, dry run |
 | `db/004_assign_fallback.sql` | A lead from outside goes to a manager when no sales person can take it |
+| `db/005_supplier_rates.sql` | Roadmap Step 2: supplier master, rate upload (checked row by row, saved as versions), rate edits that keep history, rate actions in `crm.api` |
 
 ## n8n workflows
 
@@ -64,6 +65,7 @@ Behind the screens:
 | `TRAVELCRM-WF-008-AI-Lead-Qualification` | Every 10 minutes, rates new requests with Gemini (no names, phones or emails are sent) |
 | `TRAVELCRM-ERR-001-Global-Error-Handler` | Records every workflow failure and queues failed background runs |
 | `TRAVELCRM-SETUP-001` to `-004` | Apply the database migrations (run once) |
+| `TRAVELCRM-SETUP-005` | Not created yet: applies `005_supplier_rates.sql` to the live database (waiting for approval) |
 | `TRAVELCRM-TEST-001`, `-002`, `-003` | Test harnesses; they leave no data behind |
 
 ## Where leads come from
